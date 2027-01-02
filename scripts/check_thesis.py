@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """本科生毕业论文完整稿自动核查（宁波大学人工智能学院口径）。
 
-只读解析 .docx 的 OOXML，输出分级 Markdown / JSON 核查报告。
-依赖：仅 Python 标准库；可选调用 pdftotext 做目录页码辅助核对。
+只读解析 .docx 的 OOXML，或直接解析文本型 PDF（经 pdf_adapter.py），输出分级 Markdown / JSON 核查报告。
+依赖：仅 Python 标准库；PDF 模式需 pdftotext / pdfinfo / pdffonts（poppler-utils）。
 
 用法：
     python check_thesis.py --docx <论文.docx> [--pdf <同版.pdf>] \
         [--output <报告.md>] [--json <结果.json>]
+    python check_thesis.py --pdf <论文.pdf> [--output <报告.md>] [--json <结果.json>]
 """
 import argparse
 import datetime
@@ -223,6 +224,7 @@ def read_custom_rules():
 class Report:
     def __init__(self, docx_path):
         self.docx = str(docx_path)
+        self.source_note = ""
         self.issues = []
         self.passed = []
         self.manual = []
@@ -381,18 +383,25 @@ def check_spacing(rep, blocks):
         rep.ok("行距缩进", "正文段落行距、缩进与对齐方式一致")
 
 
-def check_headings(rep, blocks):
+def check_headings(rep, blocks, pdf_mode=False):
     heads = []
     for b in blocks:
         if b["kind"] != "p" or b.get("region") not in ("正文", "附录"):
             continue
         t = b["text"].strip()
+        # 排除代码行（行号 + 代码）与图表题注、参考文献条目
+        if re.search(r"(?m)^\s*\d+\s+(?:import |def |class |from |if |for |return |[A-Za-z_]+\s*=|#)", t):
+            continue
+        if re.search(r"\.\.|={2,}|#|->|http|Tomcat|CVE-", t):
+            continue  # 代码块/命令/表格行
+        if re.match(r"^(?:图|表)\s*\d+", t) or re.match(r"^\[\d+\]", t):
+            continue
         if re.match(r"^\d+(\.\d+){0,3}[、.．\s]", t) and len(t) < 80:
             heads.append((b, t))
         elif re.match(r"^[一二三四五六七八九十]+、|^（[一二三四五六七八九十]+）", t):
             heads.append((b, t))
     for b, t in heads:
-        if re.match(r"^[一二三四五六七八九十]+、|^（[一二三四五六七八九十]+）|^\d+[、.．]", t):
+        if re.match(r"^[一二三四五六七八九十]+、|^（[一二三四五六七八九十]+）|^\d+[、.．](?!\d)", t):
             rep.add("P1", "标题编号", loc(b), clip(t, 60),
                     "阿拉伯数字分级 1 / 1.1 / 1.1.1，编号后空一格、末尾无标点",
                     "改为阿拉伯数字分级编号并统一全篇体系")
@@ -408,13 +417,16 @@ def check_headings(rep, blocks):
             if re.match(r"^\d+(\.\d+){0,2}\s+\S", t) is None:
                 rep.add("P1", "标题编号", loc(b), clip(t, 60),
                         "编号与标题文字之间空一格", "在编号后补一个半角空格")
-    # 孤立标题：标题后紧跟另一标题
-    for i in range(len(heads) - 1):
-        b1, t1 = heads[i]
-        b2, t2 = heads[i + 1]
-        if b2["idx"] == b1["idx"] + 1 and re.match(r"^\d+(\.\d+){0,2}\s+\S", t2):
-            rep.add("P2", "孤行标题", loc(b1), clip(t1, 60),
-                    "标题不得孤立留在页末", "调整分页或将标题与后续正文段保持同页")
+    # 孤立标题：标题后紧跟另一标题（章标题后直接跟节标题属正常结构；PDF 无分页语义时跳过）
+    if not pdf_mode:
+        for i in range(len(heads) - 1):
+            b1, t1 = heads[i]
+            b2, t2 = heads[i + 1]
+            if ("." in t1.split()[0]):
+                continue
+            if b2["idx"] == b1["idx"] + 1 and re.match(r"^\d+(\.\d+){0,2}\s+\S", t2):
+                rep.add("P2", "孤行标题", loc(b1), clip(t1, 60),
+                        "标题不得孤立留在页末", "调整分页或将标题与后续正文段保持同页")
     if heads and not any(x["level"] == "P1" and x["category"] in ("标题编号", "标题层级") for x in rep.issues):
         rep.ok("标题编号", "共识别 %d 条标题，编号体系合规" % len(heads))
 
@@ -433,7 +445,7 @@ def check_abstract(rep, blocks):
             t = b["text"].strip()
             if re.match(r"^关\s*键\s*词|^关键字", t):
                 kw_text += t
-            elif t and not re.match(r"^目\s*录$", t):
+            elif t and re.search(r"[\u4e00-\u9fff]", t) and not re.match(r"^目\s*录$", t):
                 cn_text += t
     if en_start is not None:
         for b in blocks[en_start + 1:]:
@@ -488,30 +500,35 @@ def check_abstract(rep, blocks):
     rep.todo("目录", "目录须由 Word 自动目录生成并更新整个目录，逐条核对页码与正文一致（含 Word/PDF 终版一致）")
 
 
-def check_captions_and_refs(rep, blocks):
+def check_captions_and_refs(rep, blocks, pdf_mode=False):
     cap_fig, cap_tbl = [], []
     for i, b in enumerate(blocks):
         if b["kind"] != "p":
             continue
         t = b["text"].strip()
         m = re.match(r"^(图|表)\s*(\d+)\s*[-－—]\s*(\d+)", t)
+        if m and re.search(r"所示|见图|如表|见表|如下|如下表|如上", t[:len(m.group(0)) + 12]):
+            continue  # 正文中的图表引用句，非题注
         if m:
             item = (b, m.group(1), int(m.group(2)), int(m.group(3)), i)
             (cap_fig if m.group(1) == "图" else cap_tbl).append(item)
             if re.match(r"^(图|表)\s*\d+\.\d+", t):
                 rep.add("P1", "图表题注", loc(b), clip(t, 60),
                         "按章编号用连字符：图1-1、表1-1", "将点号改为连字符")
-            # 位置判定
-            if m.group(1) == "图":
-                prev = blocks[i - 1] if i > 0 else None
-                if prev is None or not (prev["kind"] == "p" and prev.get("drawings", 0) > 0):
-                    rep.add("P1", "图表题注", loc(b), clip(t, 60),
-                            "图题置于图下方居中", "将图题移至图片正下方")
-            else:
-                nxt = blocks[i + 1] if i + 1 < len(blocks) else None
-                if nxt is None or nxt["kind"] != "tbl":
-                    rep.add("P1", "图表题注", loc(b), clip(t, 60),
-                            "表题置于表上方居中", "将表题移至表格正上方")
+            # 位置判定（PDF 无 drawings 信息，跳过以免误报）
+            if not pdf_mode:
+                if m.group(1) == "图":
+                    prev = blocks[i - 1] if i > 0 else None
+                    if prev is None or not (prev["kind"] == "p" and prev.get("drawings", 0) > 0):
+                        rep.add("P1", "图表题注", loc(b), clip(t, 60),
+                                "图题置于图下方居中", "将图题移至图片正下方")
+                else:
+                    nxt = blocks[i + 1] if i + 1 < len(blocks) else None
+                    if nxt is None or nxt["kind"] != "tbl":
+                        rep.add("P1", "图表题注", loc(b), clip(t, 60),
+                                "表题置于表上方居中", "将表题移至表格正上方")
+    if pdf_mode:
+        rep.todo("图表位置", "PDF 模式无法精确定位图题与图片的相对位置，须人工核对图题在下、表题在上、居中排版")
     # 编号连续性
     for kind, items in (("图", cap_fig), ("表", cap_tbl)):
         seen = defaultdict(list)
@@ -526,7 +543,9 @@ def check_captions_and_refs(rep, blocks):
     all_text = " ".join(b["text"] for b in blocks if b["kind"] in ("p", "tbl"))
     for b, kind, ch, num, _ in cap_fig + cap_tbl:
         ref = "%s%d-%d" % (kind, ch, num)
-        if ref not in all_text.replace(b["text"], "", 1):
+        ref_pat = re.compile(r"%s\s*%d\s*[-－—]\s*%d" % (kind, ch, num))
+        rest = all_text.replace(b["text"], "", 1)
+        if not ref_pat.search(rest):
             rep.add("P1", "交叉引用", loc(b), ref,
                     "所有图表须在正文中明确引用", "在正文适当位置补充「如%s所示」或「见%s」" % (ref, ref))
     for d in DEIXIS:
@@ -631,8 +650,10 @@ def check_colloquial(rep, blocks, custom_words):
         found = []
         for m in pat.finditer(t):
             w = m.group(0)
-            if w == "其实" and "其实" in t and "其实质" in t:
+            if w == "其实" and "其实质" in t:
                 continue
+            if w == "绝了" and m.start() > 0 and t[m.start() - 1] in "断拒谢灭":
+                continue  # 「断绝了」等正常书面语
             found.append((w, t[max(0, m.start() - 12):m.end() + 18]))
         for w, ctx in found[:4]:
             hits += 1
@@ -744,16 +765,24 @@ def check_consistency(rep, blocks, custom_metrics):
 
     metrics = extract_metrics(blocks, custom_metrics)
     conflicts = 0
+    cond_pat = re.compile(r"条件下|框架|模型|vs\.?|相比|不同|对比|基准|离线|云端", re.I)
     for name, vals in metrics.items():
         uniq = sorted(set(v for v, _, _ in vals))
         if len(uniq) > 1:
             conflicts += 1
             sample = vals[:6]
             detail = "；".join("%s（%s）" % (v, p) for v, p, _ in sample)
-            rep.add("P0", "数据一致性", "四方核对 · %s" % name,
-                    "检测到不同取值 %s｜%s" % ("/".join(uniq[:6]), detail),
-                    "同一指标在摘要—正文—图表—结论中取值与小数位一致",
-                    "核对实验条件是否相同；条件相同则统一数值与小数位，条件不同须在正文显式区分")
+            ctx = " ".join(c for _, _, c in vals)
+            if cond_pat.search(ctx):
+                rep.add("P2", "数据一致性", "四方核对 · %s" % name,
+                        "不同实验条件下出现多取值 %s｜%s" % ("/".join(uniq[:6]), detail),
+                        "同名指标在不同条件下须显式区分，避免被误读为前后矛盾",
+                        "核对是否已在摘要、正文、图表与结论中逐一标明对应模型、框架与实验条件")
+            else:
+                rep.add("P0", "数据一致性", "四方核对 · %s" % name,
+                        "检测到不同取值 %s｜%s" % ("/".join(uniq[:6]), detail),
+                        "同一指标在摘要—正文—图表—结论中取值与小数位一致",
+                        "核对实验条件是否相同；条件相同则统一数值与小数位，条件不同须在正文显式区分")
     if not conflicts:
         rep.ok("数据一致性", "按指标关键词归组，未发现同名指标多取值候选冲突")
 
@@ -816,6 +845,10 @@ def render_markdown(rep, pdf_path=None):
         "# 本科毕业论文完整稿核查报告",
         "",
         "- 核查对象：`%s`" % rep.docx,
+    ]
+    if rep.source_note:
+        lines.append("- 输入说明：%s" % rep.source_note)
+    lines += [
         "- 核查口径：宁波大学人工智能学院计算机科学与技术、智能科学与技术专业本科毕业论文规范（以当届学院细则为准）",
         "- 生成时间：%s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "",
@@ -859,41 +892,57 @@ def render_markdown(rep, pdf_path=None):
 
 def main():
     ap = argparse.ArgumentParser(description="本科毕业论文完整稿自动核查")
-    ap.add_argument("--docx", required=True, help="论文 .docx 路径")
-    ap.add_argument("--pdf", help="同版 PDF 路径（可选，用于目录页码辅助核对）")
+    ap.add_argument("--docx", help="论文 .docx 路径（优先，可精确核查版式）")
+    ap.add_argument("--pdf", help="论文 PDF 路径；单独提供时进入 PDF 模式，与 --docx 同提供时作辅助核对")
     ap.add_argument("--output", help="Markdown 报告输出路径")
     ap.add_argument("--json", help="JSON 结果输出路径")
     args = ap.parse_args()
+    if not args.docx and not args.pdf:
+        ap.error("至少提供 --docx 或 --pdf 之一")
 
-    docx = Path(args.docx)
-    if not docx.exists():
-        raise SystemExit("找不到文件：%s" % docx)
-    with zipfile.ZipFile(docx) as z:
-        doc_xml = z.read("word/document.xml").decode("utf-8")
-        styles_xml = z.read("word/styles.xml").decode("utf-8") if "word/styles.xml" in z.namelist() else ""
-    blocks = classify_blocks(parse_blocks(doc_xml))
-    sections = parse_sections_from_xml(doc_xml)
     custom_colo, custom_metrics = read_custom_rules()
+    pdf_mode = not args.docx
+    if pdf_mode:
+        import pdf_adapter
+        src = Path(args.pdf)
+        if not src.exists():
+            raise SystemExit("找不到文件：%s" % src)
+        blocks, page_labels, meta = pdf_adapter.parse_pdf(src)
+        classify_blocks(blocks)
+        rep = Report(src)
+        rep.source_note = "PDF 文本层解析（版式类项目见人工复核清单）"
+        pdf_adapter.check_pdf_specific(rep, blocks, page_labels, meta, src)
+    else:
+        docx = Path(args.docx)
+        if not docx.exists():
+            raise SystemExit("找不到文件：%s" % docx)
+        with zipfile.ZipFile(docx) as z:
+            doc_xml = z.read("word/document.xml").decode("utf-8")
+        blocks = classify_blocks(parse_blocks(doc_xml))
+        sections = parse_sections_from_xml(doc_xml)
+        rep = Report(docx)
+        check_page_setup(rep, sections)
+        check_body_fonts(rep, blocks)
+        check_spacing(rep, blocks)
 
-    rep = Report(docx)
-    check_page_setup(rep, sections)
-    check_body_fonts(rep, blocks)
-    check_spacing(rep, blocks)
-    check_headings(rep, blocks)
+    check_headings(rep, blocks, pdf_mode=pdf_mode)
     check_abstract(rep, blocks)
-    check_captions_and_refs(rep, blocks)
+    check_captions_and_refs(rep, blocks, pdf_mode=pdf_mode)
     check_references(rep, blocks)
     check_colloquial(rep, blocks, custom_colo)
     check_consistency(rep, blocks, custom_metrics)
     check_manual(rep)
-    pdf_hint(rep, args.pdf)
+    if not pdf_mode:
+        pdf_hint(rep, args.pdf)
 
     md = render_markdown(rep, args.pdf)
-    out_md = Path(args.output) if args.output else docx.with_name(docx.stem + "-核查报告.md")
+    src = Path(args.docx) if args.docx else Path(args.pdf)
+    out_md = Path(args.output) if args.output else src.with_name(src.stem + "-核查报告.md")
     out_md.write_text(md, encoding="utf-8")
     if args.json:
         payload = {
-            "docx": str(docx), "counts": dict(zip(("P0", "P1", "P2"), rep.counts())),
+            "source": str(src), "mode": "pdf" if pdf_mode else "docx",
+            "counts": dict(zip(("P0", "P1", "P2"), rep.counts())),
             "issues": rep.issues, "passed": rep.passed, "manual": rep.manual,
         }
         Path(args.json).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

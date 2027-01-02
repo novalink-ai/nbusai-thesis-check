@@ -44,10 +44,12 @@ agent_created: true
 
 ```
 python scripts/check_thesis.py --docx <论文.docx> [--pdf <同版.pdf>] [--output <报告.md>] [--json <结果.json>]
+python scripts/check_thesis.py --pdf <论文.pdf> [--output <报告.md>] [--json <结果.json>]
 ```
 
-- 仅依赖 Python 标准库，直接解析 `.docx` 的 OOXML，不修改原文件。
-- `--pdf` 可选：提供时调用 LibreOffice / pdftotext 辅助核对目录页码与正文分页（不存在时自动跳过并列入人工复核）。
+- 仅依赖 Python 标准库，直接解析 `.docx` 的 OOXML，不修改原文件；`--docx` 与 `--pdf` 至少提供一个。
+- 单独提供 `--pdf` 时经 `scripts/pdf_adapter.py` 进入 PDF 文本层模式（需 `pdftotext` / `pdfinfo` / `pdffonts`），可自动核查页面尺寸、嵌入字体、页码连续性、目录页码与正文实际页码比对、标题编号、摘要、图表题注与交叉引用、参考文献、口语化与数据一致性；页边距、字号、行距缩进、图表题相对位置等不能从 PDF 精确还原的项目列入人工复核清单。
+- 与 `--docx` 同提供 `--pdf` 时，辅助核对目录页码与正文分页（不存在时自动跳过并列入人工复核）。
 - 输出报告含：核查总览、按 P0/P1/P2 分级的问题清单（类别、位置、原文摘录、依据条款、整改建议）、自动核查无法判定的**人工复核清单**、通过项统计。
 - 若用户已有自定的口语词表或数据口径，把额外规则写入 `references/colloquial-rules.md` 与 `references/consistency-rules.md` 的"自定义补充"小节，脚本会读取其中的 `CUSTOM_COLLOQUIAL` / `CUSTOM_METRICS` 配置块。
 
@@ -70,4 +72,5 @@ python scripts/check_thesis.py --docx <论文.docx> [--pdf <同版.pdf>] [--outp
 - `references/format-rules.md`：宁波大学人工智能学院计算机专业本科毕业论文格式规范（可执行条款、依据与案例，含查重红线与 18 项自查清单）。
 - `references/colloquial-rules.md`：口语化消除词表、句式规则、学术替换对照与例外情形。
 - `references/consistency-rules.md`：数据一致性四方核对规则、数值抽取口径、容差与交叉引用核查。
-- `scripts/check_thesis.py`：DOCX 自动核查脚本，输出分级 Markdown / JSON 报告。
+- `scripts/check_thesis.py`：DOCX / PDF 自动核查脚本，输出分级 Markdown / JSON 报告。
+- `scripts/pdf_adapter.py`：文本型 PDF 解析适配层，供 `--pdf` 单独输入时调用。

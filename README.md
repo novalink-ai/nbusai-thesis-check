@@ -44,7 +44,8 @@ nbusai-thesis-check/
 │   ├── colloquial-rules.md           # 口语化消除词表、句式规则、学术替换对照与例外
 │   └── consistency-rules.md          # 数据一致性四方核对规则、数值抽取口径与容差
 └── scripts/
-    └── check_thesis.py               # 纯标准库 DOCX 自动核查脚本（只读）
+    ├── check_thesis.py               # 纯标准库 DOCX / PDF 自动核查脚本（只读）
+    └── pdf_adapter.py                # 文本型 PDF 解析适配层（需 poppler-utils）
 ```
 
 ---
@@ -74,10 +75,11 @@ git clone https://github.com/novalink-ai/nbusai-thesis-check.git `
 
 ### 方式二：独立运行核查脚本
 
-脚本仅依赖 **Python 3.8+ 标准库**，无需安装第三方包，可直接解析 `.docx` 的 OOXML：
+脚本仅依赖 **Python 3.8+ 标准库**，无需安装第三方包，可直接解析 `.docx` 的 OOXML；PDF 输入模式另需 `pdftotext` / `pdfinfo` / `pdffonts`（poppler-utils）：
 
 ```bash
 python scripts/check_thesis.py --docx <论文.docx>
+python scripts/check_thesis.py --pdf <论文.pdf>
 ```
 
 ---
@@ -85,21 +87,31 @@ python scripts/check_thesis.py --docx <论文.docx>
 ## 快速开始
 
 ```bash
+# 推荐：优先提供 .docx，可精确核查版式；--pdf 辅助核对目录页码与正文分页
 python scripts/check_thesis.py \
   --docx "D:/论文/毕业论文完整稿.docx" \
   --pdf  "D:/论文/毕业论文完整稿.pdf" \
   --output "D:/论文/毕业论文完整稿-核查报告.md" \
   --json  "D:/论文/毕业论文完整稿-核查报告.json"
+
+# 仅有 PDF 时：自动进入 PDF 文本层核查模式
+python scripts/check_thesis.py --pdf "D:/论文/毕业论文完整稿.pdf"
 ```
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `--docx` | 是 | 论文 `.docx` 路径，脚本只读解析，不修改原文件 |
-| `--pdf` | 否 | 同版 PDF 路径，用于辅助核对目录页码与正文分页；缺失时自动跳过并列入人工复核 |
+| `--docx` | 至少提供其一 | 论文 `.docx` 路径（优先，可精确核查版式），脚本只读解析、不修改原文件 |
+| `--pdf` | 至少提供其一 | 单独提供时进入 PDF 模式；与 `--docx` 同提供时作目录页码与分页辅助核对 |
 | `--output` | 否 | Markdown 报告输出路径，默认 `<论文名>-核查报告.md`，与论文同目录 |
 | `--json` | 否 | 结构化 JSON 结果输出路径，便于接入其他工具或统计 |
 
 报告包含：核查总览、按 P0/P1/P2 分级的问题清单（类别、位置、原文摘录、依据条款、整改建议）、自动化无法判定的**人工复核清单**与通过项统计。
+
+### PDF 输入模式的核查边界
+
+PDF 模式可自动核查：页面尺寸、嵌入字体清单、页码连续性、目录页码与正文实际页码比对、标题层级与编号、摘要与关键词、图表题注与交叉引用、参考文献著录与双向引用、口语化与数据一致性。
+
+PDF 文本层无法精确还原 Word 段落样式，因此**页边距、字号、行距缩进、图表题相对位置、图内数值**等项目会明确列入人工复核清单；如需完整版式核查，请提供 `.docx` 原件。
 
 ---
 
